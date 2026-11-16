@@ -122,3 +122,77 @@ def test_gather_load_round_tile(src_shape, index_np, axis, out_shape, dtype, til
     assert "gather_load" in t.das()
     assert "rounds(" in t.das()
     assert t.run_check()
+
+
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="GatherLoad requires C310")
+@pytest.mark.parametrize("dtype, src_shape, index", [
+    (np.float32, (7, 8), np.arange(8192, dtype=np.int32) % 7),
+    (np.float16, (3, 7, 25), [0, -1, 7, -8, 2]),
+    (np.float32, (3, 7, 512), [0, -1, 7, -8, 2]),
+])
+def test_gather_slice_shapes(dtype, src_shape, index):
+    """Short, padded and aligned rows with automatic tiling."""
+    dvm.Kernel.set_vf_fusion(0)
+    t = Tester(use_pass_opt=True)
+    src = (np.arange(np.prod(src_shape)) % 31).astype(dtype).reshape(src_shape)
+    index = np.asarray(index, dtype=np.int32)
+    axis = len(src_shape) - 2
+    valid = (index >= -7) & (index < 7)
+    expected = np.take(src, np.where(valid, index, 0), axis=axis) * valid[:, None]
+    y = t.gather_load(src, t.global_access(index), axis=axis, gather_mode=1)
+    t.store_expect(t.add(y, 1), expected + 1, 0)
+    assert t.run_check()
+
+
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="GatherLoad requires C310")
+def test_gather_slice_index_rebind_bf16():
+    t = Tester()
+    t.set_passes("ReorderLoad")
+    x = (np.arange(7 * 512).reshape(7, 512) % 31).astype(np.float32)
+    index = np.arange(5, dtype=np.int32)
+    index_op = t.global_access(index)
+    y = t.gather_load(x, index_op, axis=0, dtype=dvm.DataType.bfloat16, gather_mode=1)
+    out = t.store(t.add(y, 1))
+    t.run()
+    assert t.check(out, np.take(x, index, axis=0) + 1)
+    # Rebinding indices after codegen must not retain a stale UB/GM index cache.
+    index = np.array([-1, 3, 3, -7, 2], dtype=np.int32)
+    t.input(index_op, index)
+    t.run()
+    assert t.check(out, np.take(x, index, axis=0) + 1)
+
+
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="GatherLoad requires C310")
+@pytest.mark.parametrize("mode", [0, 1])
+def test_gather_shared_workspace_and_index(mode):
+    t = Tester(use_pass_opt=True)
+    src = (np.arange(7 * 25) % 31).astype(np.float32).reshape(7, 25)
+    shape = (11, 25) if mode == 0 else (11,)
+    indices = np.resize(np.array([0, -1, 2, -7], np.int32), shape)
+    shared = t.global_access(indices)
+    first = t.gather_load(src, shared, axis=0, gather_mode=mode)
+    second = t.gather_load(src + 1, shared, axis=0, gather_mode=mode)
+    out = t.store(t.add(first, second))
+    for index in [indices, np.roll(indices, 1).copy()]:
+        t.input(shared, index)
+        expected = np.take_along_axis(src, index, axis=0) if mode == 0 else np.take(src, index, axis=0)
+        t.run()
+        assert t.check(out, expected * 2 + 1)
+
+
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="GatherLoad requires C310")
+@pytest.mark.parametrize("mode", [0, 1])
+def test_gather_dynamic_source_and_index_shapes(mode):
+    t = Tester("vector:dyn", use_pass_opt=True)
+    idx = t.global_access([-1], "int32")
+    y = t.gather_load([-1], idx, dtype="float32", axis=0, gather_mode=mode)
+    output = t.store(t.add(y, 1))
+    for gather, count in [(7, 5), (11, 9)]:
+        src = np.arange(gather * 3, dtype=np.float32).reshape(gather, 3)
+        shape = (count,) if mode else (count, 3)
+        index = (np.arange(np.prod(shape), dtype=np.int32) % gather).reshape(shape)
+        t.input(y, src)
+        t.input(idx, index)
+        t.run()
+        expected = np.take(src, index, axis=0) if mode else np.take_along_axis(src, index, axis=0)
+        assert t.check(output, expected + 1)
