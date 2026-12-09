@@ -744,7 +744,7 @@ __aicore_inline__ void ElementAny(bcodeptr_t pc, uint64_t head, uint64_t tile) {
   ReduceBisectLoop<V_RED_MAX, T>(xd, xn, op.repeat, 1, 0, op.simd_width, (__ubuf__ T *)(op.xd));
   set_vector_mask(0, op.simd_width);
   SetVectorMask(op.simd_width);
-  vcmax_mask(xd, xd, 1, 1, 1);
+  vcmax_mask(xd, xn, 1, 1, 1);
   set_flag(PIPE_V, PIPE_S, EVENT_ID0);
   wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
   __ubuf__ uint32_t *result = (__ubuf__ uint32_t *)(op.xd);
